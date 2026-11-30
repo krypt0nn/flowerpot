@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak, Mutex, RwLock};
 
@@ -33,10 +32,6 @@ mod ask_message;
 mod message;
 mod ask_block;
 mod block;
-
-/// Amount of time a packet stream processing thread will sleep between locking
-/// and unlocking the packet stream so other threads could access it.
-const THREAD_SLEEP_DURATION: Duration = Duration::from_millis(50);
 
 pub struct NodeState {
     pub stream: Arc<Mutex<PacketStream>>,
@@ -91,48 +86,58 @@ pub fn broadcast(
 /// Handle connection.
 pub fn handle(state: NodeState) {
     // Ask remote node to share pending messages if we support their storing.
-    let mut stream = state.stream.lock()
-        .expect("failed to lock packet stream");
+    {
+        let _processing = state.handler.process_lock.lock()
+            .expect("failed to lock node processing lock");
 
-    let storages = state.handler.storages.lock()
-        .expect("failed to lock storages table");
+        let mut stream = state.stream.lock()
+            .expect("failed to lock packet stream");
 
-    for address in storages.keys() {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(
-            local_id = base64::encode(stream.local_id()),
-            peer_id = base64::encode(stream.peer_id()),
-            address = address.to_base64(),
-            "ask pending messages"
-        );
+        let storages = state.handler.storages.lock()
+            .expect("failed to lock storages table");
 
-        if state.handler.options.accept_messages &&
-            state.handler.options.fetch_pending_messages &&
-            let Err(err) = stream.send(Packet::AskPendingMessages {
-                address: address.clone(),
-                except: Box::new([])
-            })
-        {
+        for address in storages.keys() {
             #[cfg(feature = "tracing")]
-            tracing::error!(
-                ?err,
+            tracing::debug!(
                 local_id = base64::encode(stream.local_id()),
                 peer_id = base64::encode(stream.peer_id()),
-                "failed to send packet to the packets stream"
+                address = address.to_base64(),
+                "ask pending messages"
             );
 
-            return;
+            if state.handler.options.accept_messages &&
+                state.handler.options.fetch_pending_messages &&
+                let Err(err) = stream.send(Packet::AskPendingMessages {
+                    address: address.clone(),
+                    except: Box::new([])
+                })
+            {
+                #[cfg(feature = "tracing")]
+                tracing::error!(
+                    ?err,
+                    local_id = base64::encode(stream.local_id()),
+                    peer_id = base64::encode(stream.peer_id()),
+                    "failed to send packet to the packets stream"
+                );
+
+                return;
+            }
         }
     }
-
-    drop(stream);
-    drop(storages);
 
     // Process incoming packets in a loop while the stream is still stored
     // in a node handler.
     loop {
         // Allow other threads to access stream for some time.
-        std::thread::sleep(THREAD_SLEEP_DURATION);
+        std::thread::sleep(state.handler.options.packet_processing_wait_time);
+
+        // Serialize packet processing of the node's connections. A handler
+        // thread holds its incoming stream while processing a packet, and
+        // broadcasts may lock other streams. Without serialization two
+        // threads could lock two different streams and then try to lock each
+        // other's stream, which would deadlock.
+        let _processing = state.handler.process_lock.lock()
+            .expect("failed to lock node processing lock");
 
         let mut stream = state.stream.lock()
             .expect("failed to lock packet stream");

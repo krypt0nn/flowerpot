@@ -19,10 +19,11 @@
 use crate::crypto::hash::Hash;
 use crate::crypto::sign::SigningKey;
 use crate::address::Address;
+use crate::message::Message;
 use crate::block::Block;
 use crate::storage::StorageWriteResult;
 
-use super::NodeHandler;
+use super::{NodeEvent, NodeHandler};
 
 /// Run new blocks issuing usign provided node handler and signing key.
 pub fn run(
@@ -79,13 +80,26 @@ pub fn run(
         let messages = handler.map_pending_messages_mut(
             &address,
             |pending_messages| {
-                if pending_messages.len() >= min_num {
-                    Some(pending_messages.drain()
-                        .take(max_num)
-                        .collect::<Box<[_]>>())
-                } else {
-                    None
+                if pending_messages.len() < min_num {
+                    return None;
                 }
+
+                // Take at most `max_num` messages without dropping the rest
+                // of the pending messages pool.
+                let hashes = pending_messages.keys()
+                    .take(max_num)
+                    .copied()
+                    .collect::<Vec<_>>();
+
+                let mut messages = Vec::with_capacity(hashes.len());
+
+                for hash in hashes {
+                    if let Some(message) = pending_messages.remove(&hash) {
+                        messages.push((hash, message));
+                    }
+                }
+
+                Some(messages.into_boxed_slice())
             }
         ).flatten();
 
@@ -93,6 +107,22 @@ pub fn run(
         let Some(messages) = messages else {
             continue;
         };
+
+        // Skip messages which are already stored in the blockchain. This can
+        // happen if a message was received again while it was being added to
+        // a block, and writing a block with such a message would make the
+        // whole block invalid.
+        let Some(messages) = handler.map_storage(&address, |storage| {
+            messages.into_iter()
+                .filter(|(hash, _)| !storage.has_message(hash).unwrap_or(false))
+                .collect::<Box<[(Hash, Message)]>>()
+        }) else {
+            continue;
+        };
+
+        if messages.is_empty() {
+            continue;
+        }
 
         #[cfg(feature = "tracing")]
         tracing::debug!(
@@ -188,6 +218,13 @@ pub fn run(
                         block_hash = block.hash().to_base64(),
                         "share created block"
                     );
+
+                    // Notify event handlers about the newly issued block.
+                    handler.options.emit(NodeEvent::BlockAccepted {
+                        address: address.clone(),
+                        block: block.clone(),
+                        peer_id: None
+                    });
 
                     handler.send_block(address.clone(), block.clone());
                 }

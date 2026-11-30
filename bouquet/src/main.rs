@@ -29,6 +29,7 @@ mod address;
 mod message;
 mod block;
 mod blockchain;
+mod simulate;
 
 pub fn safe_rng(seed: Option<u64>) -> ChaCha20Rng {
     match seed {

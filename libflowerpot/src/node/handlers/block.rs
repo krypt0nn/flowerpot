@@ -17,12 +17,13 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use crate::crypto::base64;
+use crate::crypto::hash::Hash;
 use crate::address::Address;
 use crate::block::Block;
 use crate::storage::StorageWriteResult;
 use crate::protocol::network::PacketStream;
 use crate::protocol::packets::Packet;
-use crate::node::NodeHandler;
+use crate::node::{NodeHandler, NodeEvent};
 
 /// Handle `Block` packet.
 ///
@@ -86,78 +87,154 @@ pub fn handle(
     );
 
     // Try to write this block.
-    let should_broadcast = {
-        let local_id = base64::encode(stream.local_id());
-        let peer_id = base64::encode(stream.peer_id());
+    let write_result = handler.map_storage(
+        address.clone(),
+        |storage| storage.write_block(&block)
+    );
 
-        let address = address.clone();
-        let block = block.clone();
+    match write_result {
+        Some(Ok(StorageWriteResult::Success)) => {
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                local_id = base64::encode(stream.local_id()),
+                peer_id = base64::encode(stream.peer_id()),
+                address = address.to_base64(),
+                block_hash = block.hash().to_base64(),
+                "indexed block in tracker"
+            );
 
-        handler.map_storage(address.clone(), move |storage| {
-            match storage.write_block(&block) {
-                Ok(StorageWriteResult::Success) => {
+            // Notify event handlers about the newly accepted block.
+            handler.options.emit(NodeEvent::BlockAccepted {
+                address: address.clone(),
+                block: block.clone(),
+                peer_id: Some(*stream.peer_id())
+            });
+
+            // Remove this block from the wanted blocks table.
+            if let Some(wanted) = handler.wanted_blocks.write()
+                .expect("failed to lock wanted blocks table")
+                .get_mut(&address)
+            {
+                wanted.remove(block.hash());
+            }
+
+            // Ask the sender for the blocks which were waiting for this one.
+            let successors = handler.wanted_blocks.write()
+                .expect("failed to lock wanted blocks table")
+                .get_mut(&address)
+                .map(|wanted| {
+                    let successors = wanted.iter()
+                        .filter(|(_, prev_hash)| *prev_hash == block.hash())
+                        .map(|(hash, _)| *hash)
+                        .collect::<Vec<Hash>>();
+
+                    for hash in &successors {
+                        wanted.remove(hash);
+                    }
+
+                    successors
+                })
+                .unwrap_or_default();
+
+            for hash in successors {
+                if let Err(err) = stream.send(Packet::AskBlock {
+                    address: address.clone(),
+                    hash
+                }) {
                     #[cfg(feature = "tracing")]
-                    tracing::info!(
-                        ?local_id,
-                        ?peer_id,
-                        address = address.to_base64(),
-                        block_hash = block.hash().to_base64(),
-                        "indexed block in tracker"
-                    );
-
-                    return true;
-                }
-
-                Ok(StorageWriteResult::BlockAlreadyStored) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::info!(
-                        ?local_id,
-                        ?peer_id,
-                        address = address.to_base64(),
-                        block_hash = block.hash().to_base64(),
-                        "block was already stored"
-                    );
-                }
-
-                Ok(result) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        ?local_id,
-                        ?peer_id,
-                        address = address.to_base64(),
-                        block_hash = block.hash().to_base64(),
-                        ?result,
-                        "block was not indexed in tracker"
-                    );
-                }
-
-                Err(err) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
+                    tracing::error!(
                         ?err,
-                        ?local_id,
-                        ?peer_id,
+                        local_id = base64::encode(stream.local_id()),
+                        peer_id = base64::encode(stream.peer_id()),
                         address = address.to_base64(),
-                        block_hash = block.hash().to_base64(),
-                        "failed to write block to the tracker"
+                        "failed to send AskBlock packet"
                     );
                 }
             }
 
-            false
-        })
-    };
+            // If we've written the block to the storage then broadcast it
+            // further.
+            super::broadcast(
+                &handler.streams,
+                &[*stream.peer_id()],
+                &Packet::Block {
+                    address,
+                    block
+                }
+            );
+        }
 
-    // If we've written the block to the storage then broadcast it further.
-    if should_broadcast == Some(true) {
-        super::broadcast(
-            &handler.streams,
-            &[*stream.peer_id()],
-            &Packet::Block {
-                address,
-                block
+        Some(Ok(StorageWriteResult::BlockAlreadyStored)) => {
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                local_id = base64::encode(stream.local_id()),
+                peer_id = base64::encode(stream.peer_id()),
+                address = address.to_base64(),
+                block_hash = block.hash().to_base64(),
+                "block was already stored"
+            );
+
+            // Forget this block in the wanted blocks table since it's stored
+            // now.
+            if let Some(wanted) = handler.wanted_blocks.write()
+                .expect("failed to lock wanted blocks table")
+                .get_mut(&address)
+            {
+                wanted.remove(block.hash());
             }
-        );
+        }
+
+        Some(Ok(StorageWriteResult::OutOfHistoryBlock | StorageWriteResult::NotRootBlock)) => {
+            // We can't chain this block to our history. Remember it and ask
+            // the sender for the missing predecessor. Once the predecessor is
+            // stored, we'll ask for this block again.
+            let prev_hash = *block.prev_hash();
+
+            handler.wanted_blocks.write()
+                .expect("failed to lock wanted blocks table")
+                .entry(address.clone())
+                .or_default()
+                .insert(*block.hash(), prev_hash);
+
+            if let Err(err) = stream.send(Packet::AskBlock {
+                address,
+                hash: prev_hash
+            }) {
+                #[cfg(feature = "tracing")]
+                tracing::error!(
+                    ?err,
+                    local_id = base64::encode(stream.local_id()),
+                    peer_id = base64::encode(stream.peer_id()),
+                    "failed to send AskBlock packet"
+                );
+            }
+        }
+
+        Some(Ok(result)) => {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                local_id = base64::encode(stream.local_id()),
+                peer_id = base64::encode(stream.peer_id()),
+                address = address.to_base64(),
+                block_hash = block.hash().to_base64(),
+                ?result,
+                "block was not indexed in tracker"
+            );
+        }
+
+        Some(Err(err)) => {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                ?err,
+                local_id = base64::encode(stream.local_id()),
+                peer_id = base64::encode(stream.peer_id()),
+                address = address.to_base64(),
+                block_hash = block.hash().to_base64(),
+                "failed to write block to the tracker"
+            );
+        }
+
+        None => ()
     }
 
     true

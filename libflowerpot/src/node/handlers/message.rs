@@ -21,7 +21,7 @@ use crate::address::Address;
 use crate::message::Message;
 use crate::protocol::network::PacketStream;
 use crate::protocol::packets::Packet;
-use crate::node::NodeHandler;
+use crate::node::{NodeHandler, NodeEvent};
 
 /// Handle `Message` packet.
 ///
@@ -191,6 +191,14 @@ pub fn handle(
 
     handler.map_pending_messages_mut(&address, move |pending_messages| {
         pending_messages.insert(*message_clone.hash(), message_clone);
+    });
+
+    // Notify event handlers about the newly accepted message.
+    handler.options.emit(NodeEvent::MessageAccepted {
+        address: address.clone(),
+        message_hash: *message.hash(),
+        message_size,
+        peer_id: Some(*stream.peer_id())
     });
 
     // Broadcast this message to other connected nodes.

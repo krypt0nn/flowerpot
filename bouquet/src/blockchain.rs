@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::path::PathBuf;
+use std::time::Duration;
 use std::net::{SocketAddr, Ipv6Addr, TcpStream, TcpListener};
 
 use anyhow::Context;
@@ -139,6 +140,49 @@ pub enum BlockchainCommands {
         /// Disable blocks synchronization at startup.
         #[arg(long, alias = "disable-sync")]
         no_sync: bool
+    },
+
+    /// Simulate a flowerpot network in memory.
+    Simulate {
+        /// Seed for random numbers generator.
+        #[arg(short = 'r', long, alias = "rand", alias = "random")]
+        seed: Option<u64>,
+
+        /// Amount of nodes in the simulated network.
+        #[arg(short = 'n', long = "nodes", default_value_t = 10)]
+        nodes: usize,
+
+        /// Network sparsity in percent: amount of random nodes each node
+        /// connects to (minimum is 1).
+        #[arg(short = 'p', long, default_value_t = 20)]
+        sparsity: u8,
+
+        /// Amount of messages to send during the simulation.
+        #[arg(short = 'm', long = "messages", default_value_t = 100)]
+        messages: usize,
+
+        /// Duration of the messages burst in milliseconds. Messages are sent
+        /// at random moments within this window.
+        #[arg(long = "burst-ms", default_value_t = 5000)]
+        burst_ms: u64,
+
+        /// Path to a file where to write the simulation statistics as a JSON
+        /// document.
+        #[arg(short = 'o', long, alias = "stats", alias = "json")]
+        output: Option<PathBuf>,
+
+        /// Blockchain validator block issuing interval in milliseconds.
+        #[arg(long = "validator-wait-ms", default_value_t = 250)]
+        validator_wait_ms: u64,
+
+        /// Maximal amount of time to wait for the network to synchronize, in
+        /// seconds.
+        #[arg(long = "timeout-secs", default_value_t = 120)]
+        timeout_secs: u64,
+
+        /// Maximal size of a simulated message in bytes.
+        #[arg(long = "max-message-size", default_value_t = 256)]
+        max_message_size: usize
     }
 }
 
@@ -457,6 +501,30 @@ impl BlockchainCommands {
                         Err(err) => eprintln!("listener: {err}")
                     }
                 }
+            }
+
+            Self::Simulate {
+                seed,
+                nodes,
+                sparsity,
+                messages,
+                burst_ms,
+                output,
+                validator_wait_ms,
+                timeout_secs,
+                max_message_size
+            } => {
+                super::simulate::run(super::simulate::SimulateOptions {
+                    seed,
+                    nodes,
+                    sparsity,
+                    messages,
+                    burst: Duration::from_millis(burst_ms),
+                    output,
+                    validator_wait: Duration::from_millis(validator_wait_ms),
+                    timeout: Duration::from_secs(timeout_secs),
+                    max_message_size
+                })?;
             }
         }
 

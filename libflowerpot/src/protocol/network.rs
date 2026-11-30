@@ -562,6 +562,19 @@ impl PacketStream {
         &self.peer_id
     }
 
+    /// Calculate unique identifier of the endpoint with the provided public
+    /// key.
+    ///
+    /// Endpoint identifiers are used by packet streams to distinguish network
+    /// nodes. Two packet streams connected to each other will report each
+    /// other's endpoint identifiers.
+    pub fn endpoint_id(public_key: &PublicKey) -> [u8; 32] {
+        *blake3::keyed_hash(
+            &Self::V1_ENDPOINT_ID_SALT,
+            &public_key.to_bytes()
+        ).as_bytes()
+    }
+
     /// Get shared secret for this stream.
     #[inline]
     pub const fn shared_secret(&self) -> &[u8; 32] {

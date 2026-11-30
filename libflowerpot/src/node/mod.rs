@@ -56,6 +56,74 @@ pub enum NodeError {
     Block(BlockDecodeError)
 }
 
+/// Event emitted by a running node when it accepts new network data.
+///
+/// Events are emitted from the node's background threads and are meant to be
+/// used to collect network telemetry (for example, to track how messages and
+/// blocks propagate through the network).
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    /// New message was added to the node's pending messages pool.
+    MessageAccepted {
+        /// Blockchain address.
+        address: Address,
+
+        /// Hash of the accepted message.
+        message_hash: Hash,
+
+        /// Size of the accepted message's data in bytes.
+        message_size: usize,
+
+        /// Identifier of the peer which sent the message, or `None` if the
+        /// message was created locally.
+        peer_id: Option<[u8; 32]>
+    },
+
+    /// New block was written to the node's storage.
+    BlockAccepted {
+        /// Blockchain address.
+        address: Address,
+
+        /// Accepted block.
+        block: Block,
+
+        /// Identifier of the peer which sent the block, or `None` if the block
+        /// was issued by a local validator.
+        peer_id: Option<[u8; 32]>
+    }
+}
+
+/// Callback which is invoked by a node on every `NodeEvent`.
+#[derive(Clone)]
+pub struct NodeEventHandler(Arc<dyn Fn(NodeEvent) + Send + Sync>);
+
+impl NodeEventHandler {
+    /// Create new node event handler from the provided callback.
+    #[inline]
+    pub fn new(handler: impl Fn(NodeEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    /// Invoke the underlying callback.
+    #[inline]
+    pub fn call(&self, event: NodeEvent) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for NodeEventHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeEventHandler")
+    }
+}
+
+impl<F> From<F> for NodeEventHandler where F: Fn(NodeEvent) + Send + Sync + 'static {
+    #[inline]
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
 /// Default function for the `validator_inline_messages_filter` node option.
 ///
 /// It always inlines messages sent by the blockchain validator, and inlines
@@ -68,7 +136,7 @@ pub fn default_validator_inline_messages_filter(
     message.data().len() <= 4096 || address.verifying_key() == author
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct NodeOptions {
     /// Maximal amount of blocks included to the `History` packet which will be
     /// sent as a response on the `AskHistory` packet.
@@ -137,6 +205,12 @@ pub struct NodeOptions {
     /// Default is `10s`.
     pub validator_wait_time: Duration,
 
+    /// Amount of time a packet processing thread will sleep between locking
+    /// and unlocking the packet stream, so other threads could access it.
+    ///
+    /// Default is `50ms`.
+    pub packet_processing_wait_time: Duration,
+
     /// Minimal amount of messages needed to form a new block.
     ///
     /// Default is `1`.
@@ -153,7 +227,17 @@ pub struct NodeOptions {
     /// Message will be inlined if provided function returns `true`.
     ///
     /// Default is `default_validator_inline_messages_filter()`.
-    pub validator_inline_messages_filter: fn(&Address, &Message, &VerifyingKey) -> bool
+    pub validator_inline_messages_filter: fn(&Address, &Message, &VerifyingKey) -> bool,
+
+    /// Optional callback which is invoked by the node's background threads
+    /// when it accepts new messages and blocks.
+    ///
+    /// This option is meant to be used to collect network telemetry. The
+    /// callback must not block for a long time since it's invoked from the
+    /// packet processing threads.
+    ///
+    /// Default is `None`.
+    pub event_handler: Option<NodeEventHandler>
 }
 
 impl Default for NodeOptions {
@@ -166,9 +250,21 @@ impl Default for NodeOptions {
             fetch_pending_messages: true,
             messages_filter: None,
             validator_wait_time: Duration::from_secs(10),
+            packet_processing_wait_time: Duration::from_millis(50),
             validator_min_messages_num: 1,
             validator_max_messages_num: 128,
-            validator_inline_messages_filter: default_validator_inline_messages_filter
+            validator_inline_messages_filter: default_validator_inline_messages_filter,
+            event_handler: None
+        }
+    }
+}
+
+impl NodeOptions {
+    /// Emit an event to the configured event handler, if any.
+    #[inline]
+    pub fn emit(&self, event: NodeEvent) {
+        if let Some(handler) = &self.event_handler {
+            handler.call(event);
         }
     }
 }
@@ -329,15 +425,19 @@ impl Node {
 
         // Prepare pending messages table.
         let mut pending_messages = HashMap::with_capacity(self.storages.len());
+        let mut wanted_blocks = HashMap::with_capacity(self.storages.len());
 
         for address in self.storages.keys() {
             pending_messages.insert(address.clone(), HashMap::new());
+            wanted_blocks.insert(address.clone(), HashMap::new());
         }
 
         // Create the node handler.
         let handler = NodeHandler {
+            process_lock: Arc::new(Mutex::new(())),
             streams: Arc::new(RwLock::new(HashMap::with_capacity(self.streams.len()))),
             pending_messages: Arc::new(RwLock::new(pending_messages)),
+            wanted_blocks: Arc::new(RwLock::new(wanted_blocks)),
             storages: Arc::new(Mutex::new(self.storages)),
             options: Arc::new(options)
         };
@@ -373,6 +473,14 @@ impl Node {
 /// running node server.
 #[derive(Clone)]
 pub struct NodeHandler {
+    /// Mutex which serializes packet processing of the node's connections.
+    ///
+    /// Each connection handler locks its incoming stream while processing a
+    /// packet and may lock other streams while broadcasting packets. Without
+    /// serialization two handler threads could lock two different streams and
+    /// then try to lock each other's stream, which would deadlock.
+    process_lock: Arc<Mutex<()>>,
+
     /// Table of connections to other nodes.
     ///
     /// `[peer_id] => [stream]`
@@ -383,6 +491,11 @@ pub struct NodeHandler {
     ///
     /// `[address] => ([hash] => [message])`
     pending_messages: Arc<RwLock<HashMap<Address, HashMap<Hash, Message>>>>,
+
+    /// Table of blocks which couldn't be chained to the local history yet.
+    ///
+    /// `[address] => ([block_hash] => [prev_hash])`
+    wanted_blocks: Arc<RwLock<HashMap<Address, HashMap<Hash, Hash>>>>,
 
     /// Table of blockchain history storages which are used to keep track of
     /// blocks history, query messages and so on.
