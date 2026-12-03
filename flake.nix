@@ -20,6 +20,12 @@
 
                 config = pkgs.lib.importTOML ./Cargo.toml;
 
+                pythonEnv = pkgs.python3.withPackages (ps: with ps; [
+                    matplotlib
+                    numpy
+                    networkx
+                ]);
+
             in {
                 packages.default = pkgs.rustPlatform.buildRustPackage {
                     pname = config.package.name;
@@ -49,6 +55,19 @@
                         gcc
                         pkg-config
                     ];
+                };
+
+                packages.plot-simulations = pkgs.writeShellScriptBin "plot-simulations" ''
+                    if [ ! -f "$PWD/test/simulations/plot_simulations.py" ]; then
+                        echo "plot-simulations: run me from the repository root" >&2
+                        exit 1
+                    fi
+
+                    exec ${pythonEnv}/bin/python3 "$PWD/test/simulations/plot_simulations.py" "$@"
+                '';
+
+                devShells.charts = pkgs.mkShell {
+                    packages = [ pythonEnv ];
                 };
 
                 devShells.default = pkgs.mkShell {

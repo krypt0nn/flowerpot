@@ -222,7 +222,7 @@ pub fn run(
                     // Notify event handlers about the newly issued block.
                     handler.options.emit(NodeEvent::BlockAccepted {
                         address: address.clone(),
-                        block: block.clone(),
+                        block: Box::new(block.clone()),
                         peer_id: None
                     });
 

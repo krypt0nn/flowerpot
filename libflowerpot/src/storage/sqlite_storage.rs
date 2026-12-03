@@ -24,7 +24,7 @@ use rusqlite::Connection;
 use time::UtcDateTime;
 
 use crate::crypto::hash::Hash;
-use crate::crypto::sign::Signature;
+use crate::crypto::sign::{VerifyingKey, Signature};
 use crate::message::Message;
 use crate::block::Block;
 
@@ -124,6 +124,7 @@ impl SqliteStorage {
                 hash      BLOB    NOT NULL UNIQUE,
                 prev_hash BLOB    NOT NULL UNIQUE,
                 timestamp INTEGER NOT NULL,
+                author    BLOB    NOT NULL,
                 sign      BLOB    NOT NULL,
 
                 PRIMARY KEY (id)
@@ -136,9 +137,10 @@ impl SqliteStorage {
             );
 
             CREATE TABLE IF NOT EXISTS v1_messages (
-                hash BLOB NOT NULL UNIQUE,
-                data BLOB NOT NULL,
-                sign BLOB NOT NULL,
+                hash   BLOB NOT NULL UNIQUE,
+                data   BLOB NOT NULL,
+                author BLOB NOT NULL,
+                sign   BLOB NOT NULL,
 
                 PRIMARY KEY (hash)
             );
@@ -255,6 +257,7 @@ impl Storage for SqliteStorage {
                 chain_id,
                 prev_hash,
                 timestamp,
+                author,
                 sign
             FROM v1_blocks
             WHERE hash = ?1
@@ -266,11 +269,12 @@ impl Storage for SqliteStorage {
                 row.get::<_, u32>("chain_id")?,
                 row.get::<_, [u8; Hash::SIZE]>("prev_hash")?,
                 row.get::<_, i64>("timestamp")?,
+                row.get::<_, [u8; VerifyingKey::SIZE]>("author")?,
                 row.get::<_, [u8; Signature::SIZE]>("sign")?
             ))
         });
 
-        let (id, chain_id, prev_hash, timestamp, sign) = match result {
+        let (id, chain_id, prev_hash, timestamp, author, sign) = match result {
             Ok(result) => result,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(err) => return Err(Box::new(err) as StorageError)
@@ -278,6 +282,9 @@ impl Storage for SqliteStorage {
 
         let timestamp = UtcDateTime::from_unix_timestamp(timestamp)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
+
+        let author = VerifyingKey::from_bytes(&author)
+            .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
 
         let sign = Signature::from_bytes(&sign)
             .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
@@ -306,6 +313,7 @@ impl Storage for SqliteStorage {
             SELECT
                 v1_messages.hash as hash,
                 v1_messages.data as data,
+                v1_messages.author as author,
                 v1_messages.sign as sign
             FROM v1_messages INNER JOIN v1_block_messages
             ON v1_block_messages.message_hash = v1_messages.hash
@@ -318,6 +326,7 @@ impl Storage for SqliteStorage {
             Ok((
                 row.get::<_, [u8; Hash::SIZE]>("hash")?,
                 row.get::<_, Box<[u8]>>("data")?,
+                row.get::<_, [u8; VerifyingKey::SIZE]>("author")?,
                 row.get::<_, [u8; Signature::SIZE]>("sign")?
             ))
         })?;
@@ -325,11 +334,13 @@ impl Storage for SqliteStorage {
         let mut inline_messages = Vec::new();
 
         for row in rows {
-            let (hash, data, sign) = row?;
+            let (hash, data, author, sign) = row?;
 
             inline_messages.push(Message {
                 hash: Hash::from(hash),
                 data,
+                author: VerifyingKey::from_bytes(&author)
+                    .ok_or_else(|| rusqlite::Error::InvalidQuery)?,
                 sign: Signature::from_bytes(&sign)
                     .ok_or_else(|| rusqlite::Error::InvalidQuery)?
             });
@@ -342,6 +353,7 @@ impl Storage for SqliteStorage {
             timestamp,
             ref_messages: ref_messages.into_boxed_slice(),
             inline_messages: inline_messages.into_boxed_slice(),
+            author,
             sign
         }))
     }
@@ -362,8 +374,9 @@ impl Storage for SqliteStorage {
                     hash,
                     prev_hash,
                     timestamp,
+                    author,
                     sign
-                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             ")?;
 
             let block_id = query.insert((
@@ -371,6 +384,7 @@ impl Storage for SqliteStorage {
                 block.hash().as_bytes(),
                 block.prev_hash().as_bytes(),
                 block.timestamp().unix_timestamp(),
+                block.author().to_bytes(),
                 block.sign().to_bytes()
             ))?;
 
@@ -400,8 +414,9 @@ impl Storage for SqliteStorage {
                 INSERT INTO v1_messages (
                     hash,
                     data,
+                    author,
                     sign
-                ) VALUES (?1, ?2, ?3)
+                ) VALUES (?1, ?2, ?3, ?4)
             ")?;
 
             for message in block.inline_messages() {
@@ -414,6 +429,7 @@ impl Storage for SqliteStorage {
                 query.execute((
                     message.hash().as_bytes(),
                     message.data(),
+                    message.author().to_bytes(),
                     message.sign().to_bytes()
                 ))?;
             }
@@ -669,7 +685,7 @@ impl Storage for SqliteStorage {
             .map_err(|_| StorageError::from("failed to lock sqlite storage"))?;
 
         let mut query = lock.prepare_cached("
-            SELECT data, sign
+            SELECT data, author, sign
             FROM v1_messages
             WHERE hash = ?1
         ")?;
@@ -677,14 +693,17 @@ impl Storage for SqliteStorage {
         let result = query.query_row([hash.as_bytes()], |row| {
             Ok((
                 row.get::<_, Box<[u8]>>("data")?,
+                row.get::<_, [u8; VerifyingKey::SIZE]>("author")?,
                 row.get::<_, [u8; Signature::SIZE]>("sign")?
             ))
         });
 
         match result {
-            Ok((data, sign)) => Ok(Some(Message {
+            Ok((data, author, sign)) => Ok(Some(Message {
                 hash: *hash,
                 data,
+                author: VerifyingKey::from_bytes(&author)
+                    .ok_or_else(|| rusqlite::Error::InvalidQuery)?,
                 sign: Signature::from_bytes(&sign)
                     .ok_or_else(|| rusqlite::Error::InvalidQuery)?
             })),
@@ -699,13 +718,14 @@ impl Storage for SqliteStorage {
             .map_err(|_| StorageError::from("failed to lock sqlite storage"))?;
 
         let mut query = lock.prepare_cached("
-            INSERT INTO v1_messages (hash, data, sign)
-            VALUES (?1, ?2, ?3)
+            INSERT INTO v1_messages (hash, data, author, sign)
+            VALUES (?1, ?2, ?3, ?4)
         ")?;
 
         query.execute((
             message.hash().as_bytes(),
             message.data(),
+            message.author().to_bytes(),
             message.sign().to_bytes()
         ))?;
 

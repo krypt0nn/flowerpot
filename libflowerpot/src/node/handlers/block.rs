@@ -106,7 +106,7 @@ pub fn handle(
             // Notify event handlers about the newly accepted block.
             handler.options.emit(NodeEvent::BlockAccepted {
                 address: address.clone(),
-                block: block.clone(),
+                block: Box::new(block.clone()),
                 peer_id: Some(*stream.peer_id())
             });
 

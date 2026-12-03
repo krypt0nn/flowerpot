@@ -31,6 +31,8 @@ time = "0.3"
 blake3 = "1.8"
 constant_time_eq = "0.4"
 base64 = "0.22"
+sqisign-rs = "0.6"
+rand_core_v6 = { package = "rand_core", version = "0.6" }
 k256 = { version = "0.14", features = ["ecdh"] }
 chacha20 = { version = "0.10", optional = true }
 rand_chacha = "0.10"

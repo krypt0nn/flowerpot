@@ -22,7 +22,7 @@ use time::UtcDateTime;
 
 use crate::varint;
 use crate::crypto::hash::{Hash, Hasher};
-use crate::crypto::sign::{SigningKey, Signature, SignatureError};
+use crate::crypto::sign::{SigningKey, VerifyingKey, Signature, SignatureError};
 use crate::message::{Message, MessageDecodeError};
 use crate::address::Address;
 
@@ -45,6 +45,9 @@ pub enum BlockDecodeError {
 
     #[error("unsupported block format: {0:0X}")]
     UnsupportedFormat(u8),
+
+    #[error("invalid block author verifying key")]
+    InvalidVerifyingKey,
 
     #[error("invalid block signature format")]
     InvalidSignature,
@@ -189,6 +192,8 @@ impl BlockBuilder {
 
         let curr_hash = hasher.finalize();
 
+        let author = signing_key.as_ref().verifying_key();
+
         let sign = Signature::create(signing_key, curr_hash)?;
 
         Ok(Block {
@@ -198,6 +203,7 @@ impl BlockBuilder {
             timestamp,
             ref_messages: ref_messages.into_boxed_slice(),
             inline_messages: inline_messages.into_boxed_slice(),
+            author,
             sign
         })
     }
@@ -260,7 +266,10 @@ pub struct Block {
     /// messages' hashes only.
     pub(crate) inline_messages: Box<[Message]>,
 
-    /// Digital signature proving the block validity and containing its author.
+    /// Verifying key of the block's author.
+    pub(crate) author: VerifyingKey,
+
+    /// Digital signature proving the block validity.
     pub(crate) sign: Signature
 }
 
@@ -310,6 +319,12 @@ impl Block {
         &self.inline_messages
     }
 
+    /// Verifying key of the current block's author.
+    #[inline]
+    pub const fn author(&self) -> &VerifyingKey {
+        &self.author
+    }
+
     /// Signature of the current block.
     #[inline]
     pub const fn sign(&self) -> &Signature {
@@ -324,17 +339,16 @@ impl Block {
         self.prev_hash == Hash::ZERO
     }
 
-    /// Try to verify signature of the current block, derive verifying key of
-    /// the block's signer and reconstruct the blockchain address this block
-    /// belongs to.
+    /// Try to verify signature of the current block and reconstruct the
+    /// blockchain address this block belongs to.
     ///
     /// These operations are happening in the same single method because they're
     /// all tied together. You can query current block's verifying key from the
     /// blockchain address returned from this method.
     pub fn verify(&self) -> Result<(bool, Address), SignatureError> {
-        let (is_valid, verifying_key) = self.sign.verify(self.curr_hash)?;
+        let is_valid = self.sign.verify(self.curr_hash, &self.author)?;
 
-        Ok((is_valid, Address::new(verifying_key, self.chain_id)))
+        Ok((is_valid, Address::new(self.author.clone(), self.chain_id)))
     }
 
     /// Encode current block into a binary representation.
@@ -349,6 +363,9 @@ impl Block {
 
         // Previous block hash (fixed size).
         block.extend(self.prev_hash.as_bytes());
+
+        // Block author verifying key (fixed size).
+        block.extend(self.author.to_bytes());
 
         // Block signature (fixed size).
         block.extend(self.sign.to_bytes());
@@ -385,13 +402,13 @@ impl Block {
         let block = block.as_ref();
         let n = block.len();
 
-        // Format version byte + chain identifier (4 bytes) + prev_hash + sign
-        // + timestamp varint (1+ bytes) + list of blobs varint (1+ bytes)
+        // Format version byte + chain identifier (4 bytes) + prev_hash + author
+        // + sign + timestamp varint (1+ bytes) + list of blobs varint (1+ bytes)
         // + list of inline blobs varint (1+ bytes).
-        if n < Hash::SIZE + Signature::SIZE + 8 {
+        if n < Hash::SIZE + VerifyingKey::SIZE + Signature::SIZE + 8 {
             return Err(BlockDecodeError::TooShort {
                 got: n,
-                expected: Hash::SIZE + Signature::SIZE + 8
+                expected: Hash::SIZE + VerifyingKey::SIZE + Signature::SIZE + 8
             });
         }
 
@@ -416,16 +433,30 @@ impl Block {
 
         hasher.update(prev_hash);
 
+        // Read block author verifying key.
+        let author_offset = 1 + 4 + Hash::SIZE;
+
+        let mut author = [0; VerifyingKey::SIZE];
+
+        author.copy_from_slice(
+            &block[author_offset..author_offset + VerifyingKey::SIZE]
+        );
+
+        let author = VerifyingKey::from_bytes(&author)
+            .ok_or(BlockDecodeError::InvalidVerifyingKey)?;
+
         // Read block signature.
+        let sign_offset = author_offset + VerifyingKey::SIZE;
+
         let mut sign = [0; Signature::SIZE];
 
-        sign.copy_from_slice(&block[37..37 + Signature::SIZE]);
+        sign.copy_from_slice(&block[sign_offset..sign_offset + Signature::SIZE]);
 
         let sign = Signature::from_bytes(&sign)
             .ok_or(BlockDecodeError::InvalidSignature)?;
 
         // Read block creation timestamp.
-        let (Some(timestamp), block) = varint::read_u64(&block[37 + Signature::SIZE..]) else {
+        let (Some(timestamp), block) = varint::read_u64(&block[sign_offset + Signature::SIZE..]) else {
             return Err(BlockDecodeError::InvalidTimestamp);
         };
 
@@ -492,6 +523,7 @@ impl Block {
             timestamp,
             ref_messages: ref_messages.into_boxed_slice(),
             inline_messages: inline_messages.into_boxed_slice(),
+            author,
             sign
         })
     }

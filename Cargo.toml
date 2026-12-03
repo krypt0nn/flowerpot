@@ -4,3 +4,9 @@ members = [
     "libflowerpot",
     "bouquet"
 ]
+
+[profile.dev.package.sqisign-rs]
+opt-level = 3
+
+[profile.dev.package.sqisign-verify]
+opt-level = 3

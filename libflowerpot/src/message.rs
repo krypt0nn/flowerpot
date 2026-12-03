@@ -30,6 +30,9 @@ pub enum MessageDecodeError {
     #[error("unsupported message format: {0:0X}")]
     UnsupportedFormat(u8),
 
+    #[error("invalid message author verifying key")]
+    InvalidVerifyingKey,
+
     #[error("invalid message signature format")]
     InvalidSignature
 }
@@ -50,8 +53,10 @@ pub struct Message {
     /// limit can be applied by the node implementation individually.
     pub(crate) data: Box<[u8]>,
 
-    /// Digital signature proving the message validity and containing its
-    /// author.
+    /// Verifying key of the message author.
+    pub(crate) author: VerifyingKey,
+
+    /// Digital signature proving the message validity.
     pub(crate) sign: Signature
 }
 
@@ -61,19 +66,19 @@ impl Message {
         signing_key: impl AsRef<SigningKey>,
         data: impl Into<Box<[u8]>>
     ) -> Result<Self, SignatureError> {
+        let signing_key = signing_key.as_ref();
         let data: Box<[u8]> = data.into();
 
         let hash = Hash::calc(&data);
 
-        let sign = Signature::create(
-            signing_key,
-            hash
-        )?;
-
         Ok(Self {
             hash,
             data,
-            sign
+            author: signing_key.verifying_key(),
+            sign: Signature::create(
+                signing_key,
+                hash
+            )?
         })
     }
 
@@ -92,24 +97,38 @@ impl Message {
         &self.data
     }
 
+    /// Get verifying key of the current message's author.
+    #[inline]
+    pub const fn author(&self) -> &VerifyingKey {
+        &self.author
+    }
+
     /// Get current message signature.
     #[inline]
     pub const fn sign(&self) -> &Signature {
         &self.sign
     }
 
-    /// Derive current message's author and verify that the signature is valid.
+    /// Verify that the signature is valid for the message data and derive the
+    /// message's author.
     #[inline]
     pub fn verify(&self) -> Result<(bool, VerifyingKey), SignatureError> {
-        self.sign.verify(self.hash)
+        let is_valid = self.sign.verify(self.hash, &self.author)?;
+
+        Ok((is_valid, self.author.clone()))
     }
 
     /// Encode current message into a binary representation.
     pub fn to_bytes(&self) -> Box<[u8]> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(
+            1 + VerifyingKey::SIZE + Signature::SIZE + self.data.len()
+        );
 
         // Message format version.
         bytes.push(0);
+
+        // Message author verifying key (fixed size).
+        bytes.extend(self.author.to_bytes());
 
         // Message signature (fixed size).
         bytes.extend(self.sign.to_bytes());
@@ -127,11 +146,11 @@ impl Message {
         let bytes = bytes.as_ref();
         let n = bytes.len();
 
-        // Format byte + signature.
-        if n < Signature::SIZE + 1 {
+        // Format byte + author verifying key + signature.
+        if n < VerifyingKey::SIZE + Signature::SIZE + 1 {
             return Err(MessageDecodeError::TooShort {
                 got: n,
-                expected: Signature::SIZE + 1
+                expected: VerifyingKey::SIZE + Signature::SIZE + 1
             });
         }
 
@@ -140,32 +159,32 @@ impl Message {
             return Err(MessageDecodeError::UnsupportedFormat(bytes[0]));
         }
 
+        // Read the author's verifying key.
+        let mut author = [0; VerifyingKey::SIZE];
+
+        author.copy_from_slice(&bytes[1..VerifyingKey::SIZE + 1]);
+
+        let author = VerifyingKey::from_bytes(&author)
+            .ok_or(MessageDecodeError::InvalidVerifyingKey)?;
+
         // Read the signature.
         let mut sign = [0; Signature::SIZE];
 
-        sign.copy_from_slice(&bytes[1..Signature::SIZE + 1]);
+        sign.copy_from_slice(
+            &bytes[VerifyingKey::SIZE + 1..VerifyingKey::SIZE + Signature::SIZE + 1]
+        );
 
         let sign = Signature::from_bytes(&sign)
             .ok_or(MessageDecodeError::InvalidSignature)?;
 
-        if n == Signature::SIZE + 1 {
-            // Empty message.
-            Ok(Self {
-                hash: Hash::calc([]),
-                data: Box::new([]),
-                sign
-            })
-        }
+        let data = &bytes[VerifyingKey::SIZE + Signature::SIZE + 1..];
 
-        else {
-            let data = &bytes[Signature::SIZE + 1..];
-
-            Ok(Self {
-                hash: Hash::calc(data),
-                data: data.to_vec().into_boxed_slice(),
-                sign
-            })
-        }
+        Ok(Self {
+            hash: Hash::calc(data),
+            data: data.to_vec().into_boxed_slice(),
+            author,
+            sign
+        })
     }
 }
 

@@ -85,7 +85,7 @@ pub enum NodeEvent {
         address: Address,
 
         /// Accepted block.
-        block: Block,
+        block: Box<Block>,
 
         /// Identifier of the peer which sent the block, or `None` if the block
         /// was issued by a local validator.
