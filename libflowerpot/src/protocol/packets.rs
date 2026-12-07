@@ -72,8 +72,6 @@ pub enum Packet {
         nodes: Box<[SocketAddr]>
     },
 
-    // TODO: DHT-like packets to share which nodes know which not-inline blobs.
-
     /// Ask blockchain history.
     ///
     /// For chain `A -> B -> C -> D -> E` and packet

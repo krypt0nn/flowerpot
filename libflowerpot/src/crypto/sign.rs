@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use sqisign_rs::{generate, Level3, PublicKey};
+use sqisign_rs::{generate, Level1, PublicKey};
 use rand_chacha::rand_core::{CryptoRng, SeedableRng};
 
 use super::base64;
@@ -86,15 +86,15 @@ impl<R: CryptoRng> rand_core_v6::RngCore for RngAdapter<'_, R> {
 impl<R: CryptoRng> rand_core_v6::CryptoRng for RngAdapter<'_, R> {}
 
 /// Signature signing key.
-pub struct SigningKey(sqisign_rs::SigningKey<Level3>);
+pub struct SigningKey(sqisign_rs::SigningKey<Level1>);
 
 impl SigningKey {
     /// Bytes length of the signature signing key.
-    pub const SIZE: usize = 417;
+    pub const SIZE: usize = 270;
 
     /// Generate new random signature signing key using provided RNG.
     pub fn from_rng(rng: &mut impl CryptoRng) -> Self {
-        let (_, signing_key) = generate::<Level3>(&mut RngAdapter(rng));
+        let (_, signing_key) = generate::<Level1>(&mut RngAdapter(rng));
 
         Self(signing_key)
     }
@@ -129,7 +129,7 @@ impl SigningKey {
     }
 
     pub fn from_bytes(signing_key: &[u8; Self::SIZE]) -> Option<Self> {
-        sqisign_rs::SigningKey::<Level3>::from_bytes(&signing_key[..])
+        sqisign_rs::SigningKey::<Level1>::from_bytes(&signing_key[..])
             .ok()
             .map(Self)
     }
@@ -188,11 +188,11 @@ impl std::fmt::Display for SigningKey {
 
 /// Signature verifying key.
 #[derive(Debug, Clone)]
-pub struct VerifyingKey(PublicKey<Level3>);
+pub struct VerifyingKey(PublicKey<Level1>);
 
 impl VerifyingKey {
     /// Bytes length of the signature verifying key.
-    pub const SIZE: usize = 129;
+    pub const SIZE: usize = 83;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let buf = self.0.to_bytes();
@@ -207,7 +207,7 @@ impl VerifyingKey {
     }
 
     pub fn from_bytes(verifying_key: &[u8; Self::SIZE]) -> Option<Self> {
-        PublicKey::<Level3>::from_bytes(&verifying_key[..])
+        PublicKey::<Level1>::from_bytes(&verifying_key[..])
             .ok()
             .map(Self)
     }
@@ -239,9 +239,9 @@ impl AsRef<VerifyingKey> for VerifyingKey {
     }
 }
 
-impl From<PublicKey<Level3>> for VerifyingKey {
+impl From<PublicKey<Level1>> for VerifyingKey {
     #[inline(always)]
-    fn from(value: PublicKey<Level3>) -> Self {
+    fn from(value: PublicKey<Level1>) -> Self {
         Self(value)
     }
 }
@@ -268,11 +268,11 @@ impl std::fmt::Display for VerifyingKey {
 }
 
 #[derive(Debug, Clone)]
-pub struct Signature(sqisign_rs::Signature<Level3>);
+pub struct Signature(sqisign_rs::Signature<Level1>);
 
 impl Signature {
     /// Bytes length of the signature.
-    pub const SIZE: usize = 306;
+    pub const SIZE: usize = 200;
 
     /// Sign provided data using signing key.
     pub fn create(
@@ -330,7 +330,7 @@ impl Signature {
     }
 
     pub fn from_bytes(sign: &[u8; Self::SIZE]) -> Option<Self> {
-        sqisign_rs::Signature::<Level3>::from_bytes(&sign[..])
+        sqisign_rs::Signature::<Level1>::from_bytes(&sign[..])
             .ok()
             .map(Self)
     }
