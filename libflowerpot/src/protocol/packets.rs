@@ -390,43 +390,59 @@ impl Packet {
                 let mut nodes = Vec::new();
 
                 while i < n {
+                    // Every entry starts with a format byte and a port.
+                    if n - i < 3 {
+                        return Err(PacketDecodeError::TooShort {
+                            got: n - i,
+                            expected: 3
+                        });
+                    }
+
                     let port = u16::from_le_bytes([
                         packet[i + 1],
                         packet[i + 2]
                     ]);
 
-                    match packet[i] {
-                        0 => {
-                            let mut ip = [0; 4];
-
-                            ip.copy_from_slice(&packet[i + 3..i + 7]);
-
-                            nodes.push(SocketAddr::new(
-                                IpAddr::from(Ipv4Addr::from(ip)),
-                                port
-                            ));
-
-                            i += 7;
-                        }
-
-                        1 => {
-                            let mut ip = [0; 16];
-
-                            ip.copy_from_slice(&packet[i + 3..i + 19]);
-
-                            nodes.push(SocketAddr::new(
-                                IpAddr::from(Ipv6Addr::from(ip)),
-                                port
-                            ));
-
-                            i += 19;
-                        }
+                    let node_len = match packet[i] {
+                        0 => 7,
+                        1 => 19,
 
                         _ => return Err(PacketDecodeError::InvalidParam {
                             packet_type: "V1_NODES",
                             param: "format"
                         })
+                    };
+
+                    if n - i < node_len {
+                        return Err(PacketDecodeError::TooShort {
+                            got: n - i,
+                            expected: node_len
+                        });
                     }
+
+                    let node = match packet[i] {
+                        0 => SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(
+                                packet[i + 3],
+                                packet[i + 4],
+                                packet[i + 5],
+                                packet[i + 6]
+                            )),
+                            port
+                        ),
+
+                        _ => {
+                            let mut ip = [0; 16];
+
+                            ip.copy_from_slice(&packet[i + 3..i + 19]);
+
+                            SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port)
+                        }
+                    };
+
+                    nodes.push(node);
+
+                    i += node_len;
                 }
 
                 Ok(Self::Nodes {

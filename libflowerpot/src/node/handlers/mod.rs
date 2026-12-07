@@ -26,6 +26,9 @@ use crate::protocol::network::PacketStream;
 use super::NodeHandler;
 
 mod ask_history;
+mod ask_nodes;
+mod nodes;
+mod heartbeat;
 mod ask_pending_messages;
 mod pending_messages;
 mod ask_message;
@@ -151,6 +154,18 @@ pub fn handle(state: NodeState) {
         match packet {
             Ok(packet) => {
                 match packet {
+                    Packet::Heartbeat {
+                        id
+                    } => {
+                        if !heartbeat::handle(
+                            &mut stream,
+                            &state.handler,
+                            id
+                        ) {
+                            return;
+                        }
+                    }
+
                     Packet::AskHistory {
                         address,
                         since_block,
@@ -190,6 +205,30 @@ pub fn handle(state: NodeState) {
                             &state.handler,
                             address,
                             messages
+                        ) {
+                            return;
+                        }
+                    }
+
+                    Packet::AskNodes {
+                        max_nodes
+                    } => {
+                        if !ask_nodes::handle(
+                            &mut stream,
+                            &state.handler,
+                            max_nodes
+                        ) {
+                            return;
+                        }
+                    }
+
+                    Packet::Nodes {
+                        nodes
+                    } => {
+                        if !nodes::handle(
+                            &mut stream,
+                            &state.handler,
+                            &nodes
                         ) {
                             return;
                         }

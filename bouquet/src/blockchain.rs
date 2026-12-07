@@ -436,7 +436,8 @@ impl BlockchainCommands {
 
                 let mut node = Node::default()
                     .add_validator(address.clone(), signing_key.clone())
-                    .add_storage(address.clone(), storage);
+                    .add_storage(address.clone(), storage)
+                    .with_packet_stream_options(options.clone());
 
                 for address in nodes {
                     println!("connecting to '{address}'...");

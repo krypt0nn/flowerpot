@@ -372,6 +372,13 @@ pub fn run(options: SimulateOptions) -> anyhow::Result<()> {
             packet_processing_wait_time: Duration::from_millis(1),
             validator_min_messages_num: 1,
             validator_inline_messages_filter: |_, _, _| true,
+
+            // Simulated nodes are connected manually and are alive for the
+            // whole simulation, so they don't need heartbeats or discovery.
+            heartbeat_interval: None,
+            ask_nodes_interval: None,
+            max_heartbeat_timeout: None,
+
             event_handler: Some(NodeEventHandler::new(move |event| {
                 event_collector.lock()
                     .expect("failed to lock simulation collector")

@@ -544,6 +544,15 @@ impl PacketStream {
         self.stream.peer_addr()
     }
 
+    /// Shut down the underlying transport connection.
+    ///
+    /// The connection handler thread of the other side will receive an error
+    /// on its next read attempt and terminate the connection.
+    #[inline]
+    pub fn shutdown(&self) -> std::io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+
     /// Get unique identifier of the local stream's endpoint.
     ///
     /// It is derived from the remote party's public key and can be used to

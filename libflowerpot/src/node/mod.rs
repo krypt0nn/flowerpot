@@ -16,9 +16,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::HashMap;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::crypto::base64;
@@ -124,6 +124,63 @@ impl<F> From<F> for NodeEventHandler where F: Fn(NodeEvent) + Send + Sync + 'sta
     }
 }
 
+/// Maximal amount of network nodes which a node will remember.
+pub const MAX_KNOWN_NODES: usize = 1024;
+
+/// Maximal amount of time to wait for a connection to be established when the
+/// node tries to connect to one of the known network nodes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximal amount of connection attempts the node performs in a single
+/// reconnection round.
+const MAX_CONNECT_ATTEMPTS: usize = 8;
+
+/// Network node known to this node.
+#[derive(Debug, Clone)]
+pub struct KnownNode {
+    /// Socket address of the node.
+    address: SocketAddr,
+
+    /// Endpoint identifier of the node, if it was observed.
+    peer_id: Option<[u8; 32]>,
+
+    /// Last time a heartbeat packet was received from the node.
+    last_heartbeat: Option<Instant>
+}
+
+impl KnownNode {
+    /// Get socket address of the node.
+    #[inline]
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Get endpoint identifier of the node, if it was observed.
+    #[inline]
+    pub const fn peer_id(&self) -> Option<&[u8; 32]> {
+        self.peer_id.as_ref()
+    }
+
+    /// Get last time a heartbeat packet was received from the node.
+    #[inline]
+    pub const fn last_heartbeat(&self) -> Option<Instant> {
+        self.last_heartbeat
+    }
+}
+
+/// Check if the provided address points to one of this node's own endpoints.
+fn is_local_address(
+    address: SocketAddr,
+    local_addrs: &HashSet<SocketAddr>
+) -> bool {
+    local_addrs.iter().any(|local| {
+        local.port() == address.port() && (
+            local.ip().is_unspecified() ||
+            local.ip() == address.ip()
+        )
+    })
+}
+
 /// Default function for the `validator_inline_messages_filter` node option.
 ///
 /// It always inlines messages sent by the blockchain validator, and inlines
@@ -185,6 +242,51 @@ pub struct NodeOptions {
     ///
     /// Default is `true`.
     pub fetch_pending_messages: bool,
+
+    /// Maximal amount of network nodes' addresses which will be sent as a
+    /// response on the `AskNodes` packet.
+    ///
+    /// The same value is used as the amount of node addresses requested from
+    /// the other nodes when this node asks them for their known peers.
+    ///
+    /// Default is `64`.
+    pub max_output_nodes: usize,
+
+    /// Amount of time between the `Heartbeat` packets sent to the connected
+    /// nodes.
+    ///
+    /// Heartbeats are used by the other nodes to detect dead connections (see
+    /// `max_heartbeat_timeout`).
+    ///
+    /// Set to `None` or to zero duration to stop sending heartbeats.
+    ///
+    /// Default is `Some(60s)`.
+    pub heartbeat_interval: Option<Duration>,
+
+    /// Amount of time between the requests of other network nodes' addresses
+    /// sent to the connected nodes.
+    ///
+    /// Addresses received from these requests are stored in the node's known
+    /// nodes list, which is then used to answer incoming `AskNodes` packets
+    /// and to reconnect to the lost nodes.
+    ///
+    /// Set to `None` or to zero duration to stop asking for new nodes.
+    ///
+    /// Default is `Some(180s)`.
+    pub ask_nodes_interval: Option<Duration>,
+
+    /// Maximal amount of time a connected node may stay silent (send no
+    /// heartbeat packets) before its connection is terminated.
+    ///
+    /// This option requires the connected nodes to send heartbeats, so it must
+    /// be larger than their `heartbeat_interval`. When a connection is
+    /// terminated the node tries to connect to the next known node which is
+    /// not connected yet (requires `Node::with_packet_stream_options`).
+    ///
+    /// Set to `None` or to zero duration to keep silent connections.
+    ///
+    /// Default is `Some(120s)`.
+    pub max_heartbeat_timeout: Option<Duration>,
 
     /// When specified this function will be used to filter incoming messages
     /// and accept only those for which the provided function returned `true`.
@@ -248,6 +350,10 @@ impl Default for NodeOptions {
             accept_messages: true,
             accept_blocks: true,
             fetch_pending_messages: true,
+            max_output_nodes: 64,
+            heartbeat_interval: Some(Duration::from_secs(60)),
+            ask_nodes_interval: Some(Duration::from_secs(180)),
+            max_heartbeat_timeout: Some(Duration::from_secs(120)),
             messages_filter: None,
             validator_wait_time: Duration::from_secs(10),
             packet_processing_wait_time: Duration::from_millis(50),
@@ -286,7 +392,11 @@ pub struct Node {
     /// blocks history, query messages and so on.
     ///
     /// `[address] => [storage]`
-    storages: HashMap<Address, Box<dyn Storage + Send>>
+    storages: HashMap<Address, Box<dyn Storage + Send>>,
+
+    /// Options used by the node to open new connections to the discovered
+    /// network nodes.
+    packet_stream_options: Option<PacketStreamOptions>
 }
 
 impl Node {
@@ -362,6 +472,18 @@ impl Node {
         self
     }
 
+    /// Set packet stream options which will be used by the node to open new
+    /// connections to the discovered network nodes.
+    #[inline]
+    pub fn with_packet_stream_options(
+        mut self,
+        options: PacketStreamOptions
+    ) -> Self {
+        self.packet_stream_options = Some(options);
+
+        self
+    }
+
     /// Try to synchronize blockchain storages.
     pub fn sync(&mut self) -> Result<(), NodeError> {
         #[cfg(feature = "tracing")]
@@ -376,9 +498,6 @@ impl Node {
             );
 
             // Create batched viewer using available connections.
-            //
-            // FIXME: this won't work if streams don't share blockchain with
-            //        provided address and will LOCK THE WHOLE THREAD!!!!!!!!!
             let mut viewer = BatchedViewer::new(
                 self.streams.values_mut(),
                 address.clone()
@@ -438,7 +557,9 @@ impl Node {
             streams: Arc::new(RwLock::new(HashMap::with_capacity(self.streams.len()))),
             pending_messages: Arc::new(RwLock::new(pending_messages)),
             wanted_blocks: Arc::new(RwLock::new(wanted_blocks)),
+            known_nodes: Arc::new(RwLock::new(Vec::new())),
             storages: Arc::new(Mutex::new(self.storages)),
+            packet_stream_options: self.packet_stream_options.map(Arc::new),
             options: Arc::new(options)
         };
 
@@ -459,6 +580,63 @@ impl Node {
 
             std::thread::spawn(move || {
                 validator::run(handler, address, signing_key);
+            });
+        }
+
+        // Start the heartbeat packets sender.
+        if let Some(interval) = handler.options.heartbeat_interval
+            && !interval.is_zero()
+        {
+            let handler = handler.clone();
+
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(interval);
+
+                    handler.send_heartbeat();
+                }
+            });
+        }
+
+        // Start the network nodes discovery.
+        if let Some(interval) = handler.options.ask_nodes_interval
+            && !interval.is_zero()
+        {
+            let handler = handler.clone();
+
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(interval);
+
+                    handler.ask_nodes();
+                }
+            });
+        }
+
+        // Start the silent connections watchdog.
+        //
+        // It terminates the connections to the nodes which stopped sending
+        // heartbeat packets, and tries to connect to the other known nodes
+        // instead.
+        if let Some(timeout) = handler.options.max_heartbeat_timeout
+            && !timeout.is_zero()
+        {
+            let handler = handler.clone();
+
+            std::thread::spawn(move || {
+                let tick = (timeout / 4).max(Duration::from_millis(100));
+
+                loop {
+                    std::thread::sleep(tick);
+
+                    let terminated = handler.prune_silent_nodes(timeout);
+
+                    // Replace the lost connections with new ones, and keep
+                    // trying to connect to the network when we're alone.
+                    if terminated > 0 || handler.streams().is_empty() {
+                        handler.reconnect();
+                    }
+                }
             });
         }
 
@@ -497,11 +675,19 @@ pub struct NodeHandler {
     /// `[address] => ([block_hash] => [prev_hash])`
     wanted_blocks: Arc<RwLock<HashMap<Address, HashMap<Hash, Hash>>>>,
 
+    /// Table of network nodes known to this node. The first entry is the most
+    /// recently active node.
+    known_nodes: Arc<RwLock<Vec<KnownNode>>>,
+
     /// Table of blockchain history storages which are used to keep track of
     /// blocks history, query messages and so on.
     ///
     /// `[address] => [storage]`
     storages: Arc<Mutex<HashMap<Address, Box<dyn Storage + Send>>>>,
+
+    /// Options used by the node to open new connections to the discovered
+    /// network nodes.
+    packet_stream_options: Option<Arc<PacketStreamOptions>>,
 
     /// Node options used by the underlying packets handlers.
     options: Arc<NodeOptions>
@@ -511,6 +697,7 @@ impl NodeHandler {
     /// Add new packet stream to the node connections pool.
     pub fn add_stream(&self, stream: PacketStream) {
         let peer_id = *stream.peer_id();
+        let peer_addr = stream.peer_addr().ok();
 
         #[cfg(feature = "tracing")]
         tracing::debug!(
@@ -528,6 +715,9 @@ impl NodeHandler {
 
         self.streams_mut()
             .insert(peer_id, Arc::downgrade(&stream));
+
+        // Move the connected node to the top of the known nodes list.
+        self.touch_known_node(peer_id, peer_addr);
 
         std::thread::spawn(move || {
             handlers::handle(state);
@@ -589,6 +779,297 @@ impl NodeHandler {
             .map(|storage| callback(storage.as_mut()))
     }
 
+    /// Get list of network nodes known to this node.
+    ///
+    /// The most recently active nodes are put first.
+    pub fn known_nodes_info(&self) -> Box<[KnownNode]> {
+        self.known_nodes.read()
+            .expect("failed to lock known nodes table")
+            .clone()
+            .into_boxed_slice()
+    }
+
+    /// Get list of network nodes' addresses known to this node.
+    ///
+    /// The most recently active nodes are put first.
+    pub fn known_nodes(&self) -> Box<[SocketAddr]> {
+        self.known_nodes_info()
+            .into_iter()
+            .map(|node| node.address())
+            .collect()
+    }
+
+    /// Move the node with provided endpoint identifier to the top of the known
+    /// nodes list and update its last heartbeat time.
+    ///
+    /// Nodes which aren't known yet are added to the top of the list.
+    pub fn touch_known_node(
+        &self,
+        peer_id: [u8; 32],
+        address: Option<SocketAddr>
+    ) {
+        let mut known = self.known_nodes.write()
+            .expect("failed to lock known nodes table");
+
+        // Try to find the node by its endpoint identifier, and fall back to its
+        // socket address if the identifier isn't known yet.
+        let index = known.iter()
+            .position(|node| node.peer_id == Some(peer_id))
+            .or_else(|| address.and_then(|address| {
+                known.iter().position(|node| node.address == address)
+            }));
+
+        let mut node = match index {
+            Some(index) => known.remove(index),
+
+            None => {
+                let Some(address) = address else {
+                    return;
+                };
+
+                if known.len() >= MAX_KNOWN_NODES {
+                    known.pop();
+                }
+
+                KnownNode {
+                    address,
+                    peer_id: Some(peer_id),
+                    last_heartbeat: None
+                }
+            }
+        };
+
+        node.peer_id = Some(peer_id);
+        node.last_heartbeat = Some(Instant::now());
+
+        known.insert(0, node);
+
+        #[cfg(feature = "tracing")]
+        tracing::trace!(
+            peer_id = base64::encode(peer_id),
+            address = ?address,
+            "move network node to the top of the known nodes list"
+        );
+    }
+
+    /// Add network nodes' addresses received from another node to the bottom of
+    /// the known nodes list.
+    ///
+    /// Returns the amount of addresses which were added to the list.
+    pub fn add_known_nodes(&self, addresses: &[SocketAddr]) -> usize {
+        let mut known = self.known_nodes.write()
+            .expect("failed to lock known nodes table");
+
+        let mut added = 0;
+
+        for address in addresses {
+            if known.len() >= MAX_KNOWN_NODES {
+                break;
+            }
+
+            if known.iter().any(|node| node.address == *address) {
+                continue;
+            }
+
+            known.push(KnownNode {
+                address: *address,
+                peer_id: None,
+                last_heartbeat: None
+            });
+
+            added += 1;
+        }
+
+        added
+    }
+
+    /// Terminate connections to the nodes which didn't send heartbeat packets
+    /// for longer than the provided timeout.
+    ///
+    /// Returns the amount of terminated connections.
+    pub fn prune_silent_nodes(&self, timeout: Duration) -> usize {
+        let now = Instant::now();
+
+        // Snapshot the last heartbeat times to avoid locking the streams table
+        // and the known nodes list at the same time.
+        let heartbeats = self.known_nodes.read()
+            .expect("failed to lock known nodes table")
+            .iter()
+            .filter_map(|node| {
+                node.peer_id
+                    .map(|peer_id| (peer_id, node.last_heartbeat))
+            })
+            .collect::<HashMap<[u8; 32], Option<Instant>>>();
+
+        let mut terminated = Vec::new();
+
+        {
+            let streams = self.streams();
+
+            for (peer_id, peer) in streams.iter() {
+                let Some(Some(last_heartbeat)) = heartbeats.get(peer_id) else {
+                    continue;
+                };
+
+                if now.duration_since(*last_heartbeat) < timeout {
+                    continue;
+                }
+
+                let Some(peer) = peer.upgrade() else {
+                    terminated.push(*peer_id);
+
+                    continue;
+                };
+
+                // Shut down the underlying TCP connection, so the connection
+                // handler thread will notice the closed socket and release the
+                // stream.
+                let peer = peer.lock()
+                    .expect("failed to lock packet stream");
+
+                let _ = peer.shutdown();
+
+                terminated.push(*peer_id);
+            }
+        }
+
+        if terminated.is_empty() {
+            return 0;
+        }
+
+        {
+            let mut streams = self.streams_mut();
+
+            for peer_id in &terminated {
+                streams.remove(peer_id);
+            }
+        }
+
+        // The nodes are still known to us, but they don't send us heartbeats
+        // anymore.
+        {
+            let mut known = self.known_nodes.write()
+                .expect("failed to lock known nodes table");
+
+            for peer_id in &terminated {
+                if let Some(node) = known.iter_mut()
+                    .find(|node| node.peer_id == Some(*peer_id))
+                {
+                    node.last_heartbeat = None;
+                }
+            }
+        }
+
+        #[cfg(feature = "tracing")]
+        tracing::info!(
+            terminated = terminated.len(),
+            ?timeout,
+            "terminated silent node connections"
+        );
+
+        terminated.len()
+    }
+
+    /// Try to connect to the most recently active known node which isn't
+    /// connected yet.
+    ///
+    /// This method does nothing if the packet stream options weren't provided
+    /// to the node with `Node::with_packet_stream_options`.
+    ///
+    /// Returns `true` if a new connection was established.
+    pub fn reconnect(&self) -> bool {
+        let Some(options) = &self.packet_stream_options else {
+            return false;
+        };
+
+        // Collect the endpoints which are already in use.
+        let (connected_ids, connected_addrs, local_addrs) = {
+            let streams = self.streams();
+
+            let mut connected_ids = HashSet::with_capacity(streams.len());
+            let mut connected_addrs = HashSet::with_capacity(streams.len());
+            let mut local_addrs = HashSet::with_capacity(streams.len());
+
+            for (peer_id, peer) in streams.iter() {
+                connected_ids.insert(*peer_id);
+
+                let Some(peer) = peer.upgrade() else {
+                    continue;
+                };
+
+                // Don't block on the streams held by their handler threads.
+                let Ok(peer) = peer.try_lock() else {
+                    continue;
+                };
+
+                if let Ok(address) = peer.peer_addr() {
+                    connected_addrs.insert(address);
+                }
+
+                if let Ok(address) = peer.local_addr() {
+                    local_addrs.insert(address);
+                }
+            }
+
+            (connected_ids, connected_addrs, local_addrs)
+        };
+
+        // Pick the nodes to connect to.
+        let candidates = self.known_nodes.read()
+            .expect("failed to lock known nodes table")
+            .iter()
+            .filter(|node| {
+                node.peer_id
+                    .map(|peer_id| !connected_ids.contains(&peer_id))
+                    .unwrap_or(true)
+            })
+            .map(|node| node.address())
+            .filter(|address| !connected_addrs.contains(address))
+            .filter(|address| !is_local_address(*address, &local_addrs))
+            .take(MAX_CONNECT_ATTEMPTS)
+            .collect::<Box<[SocketAddr]>>();
+
+        for address in candidates {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(?address, "connecting to a known network node");
+
+            let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+                continue;
+            };
+
+            // The key exchange requires a new key for every connection.
+            let Ok(secret_key) = SecretKey::random() else {
+                continue;
+            };
+
+            let Ok(stream) = PacketStream::init(
+                &secret_key,
+                options.as_ref(),
+                socket
+            ) else {
+                continue;
+            };
+
+            // Ignore the nodes we're already connected to.
+            if connected_ids.contains(stream.peer_id()) {
+                continue;
+            }
+
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                address = ?stream.peer_addr(),
+                peer_id = base64::encode(stream.peer_id()),
+                "connected to a known network node"
+            );
+
+            self.add_stream(stream);
+
+            return true;
+        }
+
+        false
+    }
+
     /// Send packet to all the available streams.
     ///
     /// This is a blocking method which will wait until all the streams will
@@ -622,6 +1103,35 @@ impl NodeHandler {
                 lock.remove(&peer_id);
             }
         }
+    }
+
+    /// Ask connected nodes to share addresses of other network nodes they
+    /// know about.
+    ///
+    /// The requested amount of addresses is limited by the
+    /// `NodeOptions::max_output_nodes` option. Received addresses are stored
+    /// in the node's known nodes list and can be read with `known_nodes`.
+    ///
+    /// This is a blocking method which will wait until all the streams will
+    /// receive the packet.
+    pub fn ask_nodes(&self) {
+        self.send(Packet::AskNodes {
+            max_nodes: self.options.max_output_nodes as u64
+        });
+    }
+
+    /// Send heartbeat packet to all the connected nodes.
+    ///
+    /// This is a blocking method which will wait until all the streams will
+    /// receive the packet.
+    pub fn send_heartbeat(&self) {
+        let mut id = [0; 4];
+
+        let _ = getrandom::fill(&mut id);
+
+        self.send(Packet::Heartbeat {
+            id: u32::from_le_bytes(id)
+        });
     }
 
     /// Ask connected nodes to share their pending messages for a blockchain
