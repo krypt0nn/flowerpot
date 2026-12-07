@@ -177,7 +177,7 @@ pub enum BlockchainCommands {
 
         /// Maximal amount of time to wait for the network to synchronize, in
         /// seconds.
-        #[arg(long = "timeout-secs", default_value_t = 120)]
+        #[arg(long = "timeout-secs", default_value_t = 300)]
         timeout_secs: u64,
 
         /// Maximal size of a simulated message in bytes.
